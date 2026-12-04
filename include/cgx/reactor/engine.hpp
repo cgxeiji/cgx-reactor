@@ -174,6 +174,33 @@ constexpr std::size_t next_pow2(std::size_t n) noexcept {
     return p;
 }
 
+// -------------------------------------------------------------------------
+// registrar_guard — save/restore the thread-local engine registrars
+//
+// A trigger issued from inside a running task body runs nested in the
+// caller's engine context: the trigger installs its own registrars so the
+// nested task's suspensions reach the engine, then restores the caller's
+// registrars on exit, so the caller's next suspension still reaches the
+// engine.
+// -------------------------------------------------------------------------
+
+struct registrar_guard {
+    timer_registrar saved_timer;
+    external_suspension_registrar saved_external;
+
+    registrar_guard() noexcept
+        : saved_timer(current_timer_registrar),
+          saved_external(current_external_suspension_registrar) {}
+
+    ~registrar_guard() noexcept {
+        current_timer_registrar = saved_timer;
+        current_external_suspension_registrar = saved_external;
+    }
+
+    registrar_guard(const registrar_guard&) = delete;
+    registrar_guard& operator=(const registrar_guard&) = delete;
+};
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -874,6 +901,7 @@ private:
         if (meta.handle) { meta.handle.destroy(); meta.handle = {}; }
 
         detail::current_task_allocator = {&scratchpad_pool_[alloc], meta.size, nullptr};
+        detail::registrar_guard registrars;
         detail::current_timer_registrar = {&timer_registrar_add, this};
         detail::current_external_suspension_registrar = {&mark_suspended, this};
         meta.suspended = false;
@@ -887,14 +915,10 @@ private:
         if (!t) {
             meta.occupied = false;
             meta.suspended = true;
-            detail::current_external_suspension_registrar = {};
-            detail::current_timer_registrar = {};
             return;
         }
         meta.handle = t.handle();
         meta.handle.resume();
-        detail::current_external_suspension_registrar = {};
-        detail::current_timer_registrar = {};
 
         if (meta.handle.done()) {
             complete_task(idx);
@@ -933,6 +957,7 @@ private:
         if (meta.handle) { meta.handle.destroy(); meta.handle = {}; }
 
         detail::current_task_allocator = {&pool_[meta.offset], meta.size, nullptr};
+        detail::registrar_guard registrars;
         detail::current_timer_registrar = {&timer_registrar_add, this};
         detail::current_external_suspension_registrar = {&mark_suspended, this};
         meta.suspended = false;
@@ -960,8 +985,6 @@ private:
         }
 
         meta.handle.resume();
-        detail::current_external_suspension_registrar = {};
-        detail::current_timer_registrar = {};
 
         if (meta.handle.done()) {
             complete_task(I);
@@ -1041,6 +1064,7 @@ private:
         if (meta.handle) { meta.handle.destroy(); meta.handle = {}; }
 
         detail::current_task_allocator = {&pool_[meta.offset], meta.size, nullptr};
+        detail::registrar_guard registrars;
         detail::current_timer_registrar = {&timer_registrar_add, this};
         detail::current_external_suspension_registrar = {&mark_suspended, this};
         meta.suspended = false;
@@ -1048,14 +1072,10 @@ private:
         // Thunk returns a task; empty task = arg-taking fn.
         task t = invoke_table_[idx](this);
         if (!t) {
-            detail::current_external_suspension_registrar = {};
-            detail::current_timer_registrar = {};
             return error::task_not_registered;
         }
         meta.handle = t.handle();
         meta.handle.resume();
-        detail::current_external_suspension_registrar = {};
-        detail::current_timer_registrar = {};
 
         if (meta.handle.done()) {
             complete_task(idx);
